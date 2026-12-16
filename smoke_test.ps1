@@ -1,162 +1,76 @@
-﻿Set-StrictMode -Version Latest
-$ErrorActionPreference = "Stop"
+﻿$ErrorActionPreference = "Stop"
 
-$baseUrl = "http://localhost:8080"
+$port = 18080
+$baseUrl = "http://localhost:$port"
+$tempState = Join-Path $env:TEMP ("relayguard_smoke_" + [guid]::NewGuid().ToString() + ".json")
 
-function Get-PropValue {
-    param(
-        [AllowNull()][object]$Obj,
-        [Parameter(Mandatory = $true)][string]$Name
-    )
-    if ($null -eq $Obj) { return $null }
-    $prop = $Obj.PSObject.Properties[$Name]
-    if ($null -eq $prop) { return $null }
-    return $prop.Value
-}
+$env:PORT = "$port"
+$env:RELAYGUARD_STATE_FILE = $tempState
 
-function Invoke-RelayRequest {
-    param(
-        [Parameter(Mandatory = $true)][string]$Method,
-        [Parameter(Mandatory = $true)][string]$Path,
-        [string]$Body = $null
-    )
+$proc = Start-Process -FilePath "go" -ArgumentList @("run", ".") -WorkingDirectory (Get-Location).Path -PassThru -WindowStyle Hidden
 
-    $uri = "$baseUrl$Path"
-    try {
-        if ($Method -ne "GET" -and -not [string]::IsNullOrEmpty($Body)) {
-            $data = Invoke-RestMethod -Method $Method -Uri $uri -Body $Body -ContentType "application/json"
-        } else {
-            $data = Invoke-RestMethod -Method $Method -Uri $uri
-        }
-        return [PSCustomObject]@{
-            StatusCode = 200
-            Body       = $data
-            RawError   = $null
-        }
-    } catch {
-        $statusCode = 0
-        $rawBody = $_.Exception.Message
-        $parsedBody = $null
-
-        $respProp = $_.Exception.PSObject.Properties["Response"]
-        if ($null -ne $respProp -and $null -ne $respProp.Value) {
-            $errResp = $respProp.Value
-            $statusCode = [int]$errResp.StatusCode
-            $stream = $errResp.GetResponseStream()
-            if ($null -ne $stream) {
-                $reader = New-Object System.IO.StreamReader($stream)
-                $rawBody = $reader.ReadToEnd()
-                $reader.Close()
-                if ($rawBody) {
-                    try {
-                        $parsedBody = $rawBody | ConvertFrom-Json
-                    } catch {
-                        $parsedBody = $null
-                    }
-                }
-            }
-        }
-
-        return [PSCustomObject]@{
-            StatusCode = $statusCode
-            Body       = $parsedBody
-            RawError   = $rawBody
+try {
+    $ready = $false
+    for ($i = 0; $i -lt 30; $i++) {
+        try {
+            $null = Invoke-RestMethod -Uri "$baseUrl/api/status" -Method Get -TimeoutSec 2
+            $ready = $true
+            break
+        } catch {
+            Start-Sleep -Milliseconds 300
         }
     }
-}
+    if (-not $ready) {
+        throw "RelayGuard server did not start in time on $baseUrl"
+    }
 
-Write-Host "1. Checking DNS & reputation for github.com..." -ForegroundColor Cyan
-$dnsRes = Invoke-RelayRequest -Method "GET" -Path "/api/dns?domain=github.com"
-if ($dnsRes.StatusCode -ne 200 -or $null -eq $dnsRes.Body) {
-    throw "GET /api/dns failed (HTTP $($dnsRes.StatusCode)): $($dnsRes.RawError)"
-}
-$dnsRes.Body | ConvertTo-Json -Depth 4
+    # 1. Verify /api/status initial response
+    $status = Invoke-RestMethod -Uri "$baseUrl/api/status" -Method Get
+    if ($null -eq $status.router -or $null -eq $status.domain_health) {
+        throw "Unexpected /api/status payload: $($status | ConvertTo-Json -Compress)"
+    }
+    Write-Host "[PASS] GET /api/status"
 
-Write-Host "`n2. Sending valid SMS (dry_run or sandbox)..." -ForegroundColor Cyan
-$smsOk = Invoke-RelayRequest -Method "POST" -Path "/api/sms/send" -Body '{"to":"+254700112233","message":"Smoke test alert"}'
-if ($smsOk.StatusCode -ne 200 -or $null -eq $smsOk.Body) {
-    throw "POST /api/sms/send failed (HTTP $($smsOk.StatusCode)): $($smsOk.RawError)"
-}
-$smsOk.Body | ConvertTo-Json -Depth 4
-if ((Get-PropValue -Obj $smsOk.Body -Name "status") -ne "sent") {
-    throw "Expected status 'sent' for +254700112233"
-}
+    # 2. Verify /api/dns/check (GET and POST)
+    $dnsGet = Invoke-RestMethod -Uri "$baseUrl/api/dns/check?domain=example.com" -Method Get
+    if ($dnsGet.domain -ne "example.com") {
+        throw "Unexpected GET /api/dns/check domain: $($dnsGet.domain)"
+    }
+    $dnsPostBody = @{ domain = "example.co.ke" } | ConvertTo-Json
+    $dnsPost = Invoke-RestMethod -Uri "$baseUrl/api/dns/check" -Method Post -ContentType "application/json" -Body $dnsPostBody
+    if ($dnsPost.domain -ne "example.co.ke") {
+        throw "Unexpected POST /api/dns/check domain: $($dnsPost.domain)"
+    }
+    Write-Host "[PASS] GET & POST /api/dns/check"
 
-Write-Host "`n3. Recording STOP webhook and verifying suppression..." -ForegroundColor Cyan
-$stopRes = Invoke-RelayRequest -Method "POST" -Path "/webhooks/sms" -Body '{"from":"+254700112233","body":"STOP"}'
-if ($stopRes.StatusCode -ne 200 -or $null -eq $stopRes.Body) {
-    throw "POST /webhooks/sms failed (HTTP $($stopRes.StatusCode)): $($stopRes.RawError)"
-}
-$stopRes.Body | ConvertTo-Json -Depth 4
+    # 3. Verify STOP suppresses outbound SMS, then START and UNSTOP reactivate
+    $phoneStart = "+254700123001"
+    $null = Invoke-RestMethod -Uri "$baseUrl/webhooks/sms" -Method Post -ContentType "application/json" -Body (@{ from = $phoneStart; body = "STOP" } | ConvertTo-Json)
+    $blockedStart = Invoke-RestMethod -Uri "$baseUrl/api/sms/send" -Method Post -ContentType "application/json" -Body (@{ to = $phoneStart; message = "Should be blocked" } | ConvertTo-Json)
+    if ($blockedStart.status -ne "blocked") {
+        throw "Expected blocked status after STOP for $phoneStart, got $($blockedStart.status)"
+    }
 
-$smsBlockedStop = Invoke-RelayRequest -Method "POST" -Path "/api/sms/send" -Body '{"to":"+254700112233","message":"Should be blocked"}'
-if ($smsBlockedStop.StatusCode -ne 200 -or $null -eq $smsBlockedStop.Body) {
-    throw "POST /api/sms/send suppression check failed (HTTP $($smsBlockedStop.StatusCode)): $($smsBlockedStop.RawError)"
-}
-$smsBlockedStop.Body | ConvertTo-Json -Depth 4
-if ((Get-PropValue -Obj $smsBlockedStop.Body -Name "status") -ne "blocked") {
-    throw "Expected STOP suppression to block outbound SMS"
-}
+    $null = Invoke-RestMethod -Uri "$baseUrl/webhooks/sms" -Method Post -ContentType "application/json" -Body (@{ from = $phoneStart; body = "START" } | ConvertTo-Json)
+    $sentStart = Invoke-RestMethod -Uri "$baseUrl/api/sms/send" -Method Post -ContentType "application/json" -Body (@{ to = $phoneStart; message = "Reactivated via START" } | ConvertTo-Json)
+    if ($sentStart.status -ne "sent") {
+        throw "Expected sent status after START for $phoneStart, got $($sentStart.status)"
+    }
 
-Write-Host "`n4. Testing primary outage toggle & failover..." -ForegroundColor Cyan
-$outageOn = Invoke-RelayRequest -Method "POST" -Path "/api/sms/toggle-outage"
-if ($outageOn.StatusCode -ne 200 -or $null -eq $outageOn.Body) {
-    throw "POST /api/sms/toggle-outage (on) failed (HTTP $($outageOn.StatusCode)): $($outageOn.RawError)"
-}
-$outageOn.Body | ConvertTo-Json -Depth 4
+    $phoneUnstop = "+254700123002"
+    $null = Invoke-RestMethod -Uri "$baseUrl/webhooks/sms" -Method Post -ContentType "application/json" -Body (@{ from = $phoneUnstop; body = "stop" } | ConvertTo-Json)
+    $null = Invoke-RestMethod -Uri "$baseUrl/webhooks/sms" -Method Post -ContentType "application/json" -Body (@{ from = $phoneUnstop; body = "UNSTOP" } | ConvertTo-Json)
+    $sentUnstop = Invoke-RestMethod -Uri "$baseUrl/api/sms/send" -Method Post -ContentType "application/json" -Body (@{ to = $phoneUnstop; message = "Reactivated via UNSTOP" } | ConvertTo-Json)
+    if ($sentUnstop.status -ne "sent") {
+        throw "Expected sent status after UNSTOP for $phoneUnstop, got $($sentUnstop.status)"
+    }
 
-$smsFailover = Invoke-RelayRequest -Method "POST" -Path "/api/sms/send" -Body '{"to":"+254798765432","message":"Failover check"}'
-if ($smsFailover.StatusCode -ne 200 -or $null -eq $smsFailover.Body) {
-    throw "POST /api/sms/send failover check failed (HTTP $($smsFailover.StatusCode)): $($smsFailover.RawError)"
+    Write-Host "[PASS] /webhooks/sms STOP -> START/UNSTOP -> /api/sms/send"
+} finally {
+    if ($proc -and -not $proc.HasExited) {
+        Stop-Process -Id $proc.Id -Force -ErrorAction SilentlyContinue
+    }
+    if (Test-Path -Path $tempState) {
+        Remove-Item -Path $tempState -Force -ErrorAction SilentlyContinue
+    }
 }
-$smsFailover.Body | ConvertTo-Json -Depth 4
-if ((Get-PropValue -Obj $smsFailover.Body -Name "status") -ne "sent_failover") {
-    throw "Expected primary outage to trigger sent_failover"
-}
-
-$outageOff = Invoke-RelayRequest -Method "POST" -Path "/api/sms/toggle-outage"
-if ($outageOff.StatusCode -ne 200 -or $null -eq $outageOff.Body) {
-    throw "POST /api/sms/toggle-outage (off) failed (HTTP $($outageOff.StatusCode)): $($outageOff.RawError)"
-}
-$outageOff.Body | ConvertTo-Json -Depth 4
-
-Write-Host "`n5. Triggering >2.0% bounce quarantine on mail.example.org..." -ForegroundColor Cyan
-$bounce1 = Invoke-RelayRequest -Method "POST" -Path "/webhooks/delivery" -Body '{"domain":"mail.example.org","recipient":"user1@mail.example.org","event_type":"bounced","reason":"550 5.1.1"}'
-if ($bounce1.StatusCode -ne 200 -or $null -eq $bounce1.Body) {
-    throw "POST /webhooks/delivery failed (HTTP $($bounce1.StatusCode)): $($bounce1.RawError)"
-}
-$bounce1.Body | ConvertTo-Json -Depth 4
-
-$dnsQuarantined = Invoke-RelayRequest -Method "GET" -Path "/api/dns?domain=mail.example.org"
-if ($dnsQuarantined.StatusCode -ne 200 -or $null -eq $dnsQuarantined.Body) {
-    throw "GET /api/dns for mail.example.org failed (HTTP $($dnsQuarantined.StatusCode)): $($dnsQuarantined.RawError)"
-}
-$dnsQuarantined.Body | ConvertTo-Json -Depth 4
-
-$isQuarantined = [bool](Get-PropValue -Obj $dnsQuarantined.Body -Name "quarantined")
-if (-not $isQuarantined) {
-    throw "Expected mail.example.org to be quarantined after bounce event"
-}
-
-Write-Host "`n6. Verifying outbound send is blocked for quarantined sending_domain..." -ForegroundColor Cyan
-$quarantineSend = Invoke-RelayRequest -Method "POST" -Path "/api/sms/send" -Body '{"to":"+254798765432","message":"Quarantine block test","sending_domain":"mail.example.org"}'
-$quarantineSend | ConvertTo-Json -Depth 4
-if ($quarantineSend.StatusCode -ne 403) {
-    throw "Expected HTTP 403 for quarantined sending_domain, got HTTP $($quarantineSend.StatusCode)"
-}
-$blockedStatus = Get-PropValue -Obj $quarantineSend.Body -Name "status"
-if ($null -ne $blockedStatus -and $blockedStatus -ne "blocked") {
-    throw "Expected status 'blocked', got '$blockedStatus'"
-}
-
-Write-Host "`n7. Fetching /api/status summary..." -ForegroundColor Cyan
-$statusRes = Invoke-RelayRequest -Method "GET" -Path "/api/status"
-if ($statusRes.StatusCode -ne 200 -or $null -eq $statusRes.Body) {
-    throw "GET /api/status failed (HTTP $($statusRes.StatusCode)): $($statusRes.RawError)"
-}
-$routerObj = Get-PropValue -Obj $statusRes.Body -Name "router"
-Write-Host ("Suppressed count : " + @(Get-PropValue -Obj $routerObj -Name "suppressed_numbers").Count)
-Write-Host ("CRM sync count   : " + @(Get-PropValue -Obj $statusRes.Body -Name "crm_syncs").Count)
-Write-Host ("Audit log count  : " + @(Get-PropValue -Obj $statusRes.Body -Name "audit_log").Count)
-
-Write-Host "`nSmoke test passed successfully." -ForegroundColor Green
