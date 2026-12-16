@@ -1,0 +1,9 @@
+﻿# Build artifacts
+relayguard.exe
+relayguard
+*.test
+
+# Local runtime state & secrets
+relayguard_state.json
+relayguard_state.json.tmp
+.env

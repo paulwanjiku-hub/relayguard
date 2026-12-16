@@ -1,0 +1,1 @@
+{"domain":"mail.example.org","recipient":"user@mail.example.org","event_type":"bounced","reason":"550 5.1.1 mailbox not found"}

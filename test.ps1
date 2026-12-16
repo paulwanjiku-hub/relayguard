@@ -1,0 +1,1 @@
+Invoke-RestMethod -Method Post -Uri "http://localhost:8080/api/sms/send" -InFile ".\payload.json" -ContentType "application/json"
