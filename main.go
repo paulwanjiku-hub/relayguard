@@ -345,3 +345,118 @@ func writeJSON(w http.ResponseWriter, status int, payload any) {
 	w.WriteHeader(status)
 	_ = json.NewEncoder(w).Encode(payload)
 }
+func buildMux(
+	persistence *store.FilePersistence,
+	smsRouter *router.SMSRouter,
+	tracker *health.Tracker,
+	auditStore *audit.Store,
+) *http.ServeMux {
+	mux := http.NewServeMux()
+
+	mux.HandleFunc("/webhooks/sms", func(w http.ResponseWriter, r *http.Request) {
+		if r.Method != http.MethodPost {
+			http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
+			return
+		}
+		var payload struct {
+			From string `json:"from"`
+			Body string `json:"body"`
+		}
+		if err := json.NewDecoder(r.Body).Decode(&payload); err != nil {
+			http.Error(w, "invalid json", http.StatusBadRequest)
+			return
+		}
+		if strings.EqualFold(strings.TrimSpace(payload.Body), "STOP") {
+			smsRouter.OptOut(payload.From)
+			auditStore.RecordEvent("opt_out", payload.From, "suppressed", "Received STOP webhook")
+			auditStore.RecordCRMSync(payload.From, "opted_out", "hubspot_contacts_mock")
+			saveState(persistence, smsRouter, tracker, auditStore)
+		}
+		w.Header().Set("Content-Type", "application/json")
+		_ = json.NewEncoder(w).Encode(map[string]any{"status": "ok"})
+	})
+
+	mux.HandleFunc("/webhooks/delivery", func(w http.ResponseWriter, r *http.Request) {
+		if r.Method != http.MethodPost {
+			http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
+			return
+		}
+		var ev health.DeliveryEvent
+		if err := json.NewDecoder(r.Body).Decode(&ev); err != nil {
+			http.Error(w, "invalid json", http.StatusBadRequest)
+			return
+		}
+		if _, err := tracker.Record(ev); err != nil {
+			http.Error(w, err.Error(), http.StatusBadRequest)
+			return
+		}
+		auditStore.RecordEvent("delivery_webhook", ev.Domain, ev.EventType, ev.Reason)
+		if strings.EqualFold(ev.EventType, "bounced") {
+			auditStore.RecordCRMSync(ev.Recipient, "bounced", "hubspot_contacts_mock")
+		}
+		saveState(persistence, smsRouter, tracker, auditStore)
+		w.Header().Set("Content-Type", "application/json")
+		_ = json.NewEncoder(w).Encode(map[string]any{"status": "recorded"})
+	})
+
+	mux.HandleFunc("/api/sms/send", func(w http.ResponseWriter, r *http.Request) {
+		if r.Method != http.MethodPost {
+			http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
+			return
+		}
+		var req struct {
+			To      string `json:"to"`
+			Message string `json:"message"`
+		}
+		if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+			http.Error(w, "invalid json", http.StatusBadRequest)
+			return
+		}
+		if smsRouter.IsSuppressed(req.To) {
+			auditStore.RecordEvent("sms_send", req.To, "blocked", "Recipient opted out via STOP")
+			saveState(persistence, smsRouter, tracker, auditStore)
+			w.Header().Set("Content-Type", "application/json")
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"status":   "blocked",
+				"provider": "suppression_store",
+				"details":  "Recipient opted out via STOP",
+			})
+			return
+		}
+		w.Header().Set("Content-Type", "application/json")
+		_ = json.NewEncoder(w).Encode(map[string]any{"status": "sent", "to": req.To})
+	})
+
+	mux.HandleFunc("/api/outbound/send", func(w http.ResponseWriter, r *http.Request) {
+		if r.Method != http.MethodPost {
+			http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
+			return
+		}
+		var req struct {
+			Domain    string `json:"domain"`
+			Recipient string `json:"recipient"`
+			Subject   string `json:"subject"`
+		}
+		if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+			http.Error(w, "invalid json", http.StatusBadRequest)
+			return
+		}
+		quarantined, bounceRate := tracker.IsQuarantined(req.Domain)
+		if quarantined {
+			auditStore.RecordEvent("outbound_send", req.Domain, "blocked", "domain_quarantined")
+			saveState(persistence, smsRouter, tracker, auditStore)
+			w.Header().Set("Content-Type", "application/json")
+			w.WriteHeader(http.StatusForbidden)
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"status":          "blocked",
+				"reason":          "domain_quarantined",
+				"bounce_rate_pct": bounceRate,
+			})
+			return
+		}
+		w.Header().Set("Content-Type", "application/json")
+		_ = json.NewEncoder(w).Encode(map[string]any{"status": "queued", "domain": req.Domain})
+	})
+
+	return mux
+}
