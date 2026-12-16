@@ -1,4 +1,4 @@
-﻿package main
+package main
 
 import (
 	"encoding/json"
@@ -56,6 +56,44 @@ func main() {
 		res := dnsChecker.Check(domain)
 		quarantined, bounceRate := healthTracker.IsQuarantined(domain)
 
+		writeJSON(w, http.StatusOK, map[string]any{
+			"domain":          res.Domain,
+			"has_mx":          res.HasMX,
+			"has_spf":         res.HasSPF,
+			"spf_record":      res.SPFRecord,
+			"has_dmarc":       res.HasDMARC,
+			"dmarc_record":    res.DMARCRecord,
+			"healthy":         res.Healthy && !quarantined,
+			"quarantined":     quarantined,
+			"bounce_rate_pct": bounceRate,
+		})
+	})
+
+	http.HandleFunc("/api/dns/check", func(w http.ResponseWriter, r *http.Request) {
+		domain := strings.TrimSpace(r.URL.Query().Get("domain"))
+		if r.Method == http.MethodPost {
+			var body struct {
+				Domain string `json:"domain"`
+			}
+			if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
+				writeJSON(w, http.StatusBadRequest, map[string]string{"error": "invalid JSON payload"})
+				return
+			}
+			if strings.TrimSpace(body.Domain) != "" {
+				domain = strings.TrimSpace(body.Domain)
+			}
+		} else if r.Method != http.MethodGet {
+			writeJSON(w, http.StatusMethodNotAllowed, map[string]string{"error": "method not allowed"})
+			return
+		}
+
+		if domain == "" {
+			writeJSON(w, http.StatusBadRequest, map[string]string{"error": "domain is required"})
+			return
+		}
+
+		res := dnsChecker.Check(domain)
+		quarantined, bounceRate := healthTracker.IsQuarantined(domain)
 		writeJSON(w, http.StatusOK, map[string]any{
 			"domain":          res.Domain,
 			"has_mx":          res.HasMX,
@@ -153,6 +191,17 @@ func main() {
 			saveState(persistence, smsRouter, healthTracker, auditStore)
 			writeJSON(w, http.StatusOK, map[string]string{
 				"action": "suppressed",
+				"number": from,
+			})
+			return
+		}
+		if bodyUpper == "START" || bodyUpper == "UNSTOP" {
+			smsRouter.OptIn(from)
+			auditStore.RecordEvent("opt_in", from, "active", "Received "+bodyUpper)
+			auditStore.RecordCRMSync(from, "opted_in", "hubspot_contacts_mock")
+			saveState(persistence, smsRouter, healthTracker, auditStore)
+			writeJSON(w, http.StatusOK, map[string]string{
+				"action": "reactivated",
 				"number": from,
 			})
 			return
@@ -260,8 +309,12 @@ func main() {
 		})
 	})
 
-	log.Println("RelayGuard Go engine running on http://localhost:8080")
-	if err := http.ListenAndServe(":8080", nil); err != nil {
+	port := strings.TrimSpace(os.Getenv("PORT"))
+	if port == "" {
+		port = "8080"
+	}
+	log.Printf("RelayGuard Go engine running on http://localhost:%s", port)
+	if err := http.ListenAndServe(":"+port, nil); err != nil {
 		log.Fatal(err)
 	}
 }
@@ -345,6 +398,7 @@ func writeJSON(w http.ResponseWriter, status int, payload any) {
 	w.WriteHeader(status)
 	_ = json.NewEncoder(w).Encode(payload)
 }
+
 func buildMux(
 	persistence *store.FilePersistence,
 	smsRouter *router.SMSRouter,
@@ -352,6 +406,63 @@ func buildMux(
 	auditStore *audit.Store,
 ) *http.ServeMux {
 	mux := http.NewServeMux()
+	dnsChecker := dns.NewChecker()
+
+	mux.HandleFunc("/api/status", func(w http.ResponseWriter, r *http.Request) {
+		if r.Method != http.MethodGet {
+			http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
+			return
+		}
+		entries, crmSyncs := auditStore.Snapshot()
+		w.Header().Set("Content-Type", "application/json")
+		_ = json.NewEncoder(w).Encode(map[string]any{
+			"router": map[string]any{
+				"primary_down":        smsRouter.IsPrimaryDown(),
+				"sandbox_credentials": smsRouter.HasSandboxCredentials(),
+				"suppressed_numbers":  smsRouter.SuppressedNumbers(),
+			},
+			"domain_health": tracker.Snapshot(),
+			"crm_syncs":     crmSyncs,
+			"audit_log":     entries,
+		})
+	})
+
+	mux.HandleFunc("/api/dns/check", func(w http.ResponseWriter, r *http.Request) {
+		domain := strings.TrimSpace(r.URL.Query().Get("domain"))
+		if r.Method == http.MethodPost {
+			var body struct {
+				Domain string `json:"domain"`
+			}
+			if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
+				http.Error(w, "invalid json", http.StatusBadRequest)
+				return
+			}
+			if strings.TrimSpace(body.Domain) != "" {
+				domain = strings.TrimSpace(body.Domain)
+			}
+		} else if r.Method != http.MethodGet {
+			http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
+			return
+		}
+		if domain == "" {
+			http.Error(w, "domain is required", http.StatusBadRequest)
+			return
+		}
+		res := dnsChecker.Check(domain)
+		quarantined, bounceRate := tracker.IsQuarantined(domain)
+		w.Header().Set("Content-Type", "application/json")
+		_ = json.NewEncoder(w).Encode(map[string]any{
+			"domain":          res.Domain,
+			"has_mx":          res.HasMX,
+			"has_spf":         res.HasSPF,
+			"spf_record":      res.SPFRecord,
+			"has_dmarc":       res.HasDMARC,
+			"dmarc_record":    res.DMARCRecord,
+			"healthy":         res.Healthy && !quarantined,
+			"quarantined":     quarantined,
+			"bounce_rate_pct": bounceRate,
+		})
+	})
 
 	mux.HandleFunc("/webhooks/sms", func(w http.ResponseWriter, r *http.Request) {
 		if r.Method != http.MethodPost {
@@ -367,17 +478,17 @@ func buildMux(
 			return
 		}
 		bodyClean := strings.ToUpper(strings.TrimSpace(payload.Body))
-                if bodyClean == "STOP" {
-                        smsRouter.OptOut(payload.From)
-                        auditStore.RecordEvent("opt_out", payload.From, "suppressed", "Received STOP webhook")
-                        auditStore.RecordCRMSync(payload.From, "opted_out", "hubspot_contacts_mock")
-                        saveState(persistence, smsRouter, tracker, auditStore)
-                } else if bodyClean == "START" || bodyClean == "UNSTOP" {
-                        smsRouter.OptIn(payload.From)
-                        auditStore.RecordEvent("opt_in", payload.From, "active", "Received "+bodyClean+" webhook")
-                        auditStore.RecordCRMSync(payload.From, "opted_in", "hubspot_contacts_mock")
-                        saveState(persistence, smsRouter, tracker, auditStore)
-                }
+		if bodyClean == "STOP" {
+			smsRouter.OptOut(payload.From)
+			auditStore.RecordEvent("opt_out", payload.From, "suppressed", "Received STOP webhook")
+			auditStore.RecordCRMSync(payload.From, "opted_out", "hubspot_contacts_mock")
+			saveState(persistence, smsRouter, tracker, auditStore)
+		} else if bodyClean == "START" || bodyClean == "UNSTOP" {
+			smsRouter.OptIn(payload.From)
+			auditStore.RecordEvent("opt_in", payload.From, "active", "Received "+bodyClean+" webhook")
+			auditStore.RecordCRMSync(payload.From, "opted_in", "hubspot_contacts_mock")
+			saveState(persistence, smsRouter, tracker, auditStore)
+		}
 		w.Header().Set("Content-Type", "application/json")
 		_ = json.NewEncoder(w).Encode(map[string]any{"status": "ok"})
 	})

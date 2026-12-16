@@ -7,6 +7,18 @@ $tempState = Join-Path $env:TEMP ("relayguard_smoke_" + [guid]::NewGuid().ToStri
 $env:PORT = "$port"
 $env:RELAYGUARD_STATE_FILE = $tempState
 
+function Stop-PortListener([int]$TargetPort) {
+    Get-NetTCPConnection -LocalPort $TargetPort -State Listen -ErrorAction SilentlyContinue |
+        Select-Object -ExpandProperty OwningProcess -Unique |
+        ForEach-Object {
+            if ($_ -and $_ -ne $PID) {
+                Stop-Process -Id $_ -Force -ErrorAction SilentlyContinue
+            }
+        }
+}
+
+Stop-PortListener -TargetPort $port
+
 $proc = Start-Process -FilePath "go" -ArgumentList @("run", ".") -WorkingDirectory (Get-Location).Path -PassThru -WindowStyle Hidden
 
 try {
@@ -67,6 +79,7 @@ try {
 
     Write-Host "[PASS] /webhooks/sms STOP -> START/UNSTOP -> /api/sms/send"
 } finally {
+    Stop-PortListener -TargetPort $port
     if ($proc -and -not $proc.HasExited) {
         Stop-Process -Id $proc.Id -Force -ErrorAction SilentlyContinue
     }
