@@ -1,7 +1,11 @@
 ﻿package main
 
 import (
+    "encoding/json"
+    "net/http"
+    "net/http/httptest"
     "path/filepath"
+    "strings"
     "testing"
 
     "relayguard/internal/audit"
@@ -53,5 +57,70 @@ func TestSaveAndLoadStateRoundTrip(t *testing.T) {
     }
     if len(crmSyncs) != 1 || crmSyncs[0].Contact != "+254700111222" || crmSyncs[0].Event != "opted_out" {
         t.Fatalf("unexpected restored CRM syncs: %+v", crmSyncs)
+    }
+}
+
+func TestEndToEndHTTPHandlers(t *testing.T) {
+    statePath := filepath.Join(t.TempDir(), "relayguard_state.json")
+    persistence := store.NewFilePersistence(statePath)
+
+    smsRouter := router.NewSMSRouter()
+    tracker := health.NewTracker(health.DefaultBounceThreshold)
+    auditStore := audit.NewStore(100)
+
+    srv1 := httptest.NewServer(buildMux(persistence, smsRouter, tracker, auditStore))
+
+    postJSON := func(baseURL, path, body string) *http.Response {
+        t.Helper()
+        resp, err := http.Post(baseURL+path, "application/json", strings.NewReader(body))
+        if err != nil {
+            t.Fatalf("POST %s failed: %v", path, err)
+        }
+        return resp
+    }
+
+    // 1. Trigger STOP webhook for +254700111222
+    resp := postJSON(srv1.URL, "/webhooks/sms", `{"from":"+254700111222","body":"STOP"}`)
+    resp.Body.Close()
+    if resp.StatusCode != http.StatusOK {
+        t.Fatalf("expected 200 from /webhooks/sms, got %d", resp.StatusCode)
+    }
+
+    // 2. Trigger bounced delivery webhook to quarantine domain
+    resp = postJSON(srv1.URL, "/webhooks/delivery", `{"domain":"bounced.example.co.ke","recipient":"user@bounced.example.co.ke","event_type":"bounced","reason":"550 mailbox unavailable"}`)
+    resp.Body.Close()
+    if resp.StatusCode != http.StatusOK {
+        t.Fatalf("expected 200 from /webhooks/delivery, got %d", resp.StatusCode)
+    }
+
+    // Stop first server instance before spinning up the restarted instance
+    srv1.Close()
+
+    // 3. Spin up second server instance with fresh stores and loadState from disk
+    restartedPersistence := store.NewFilePersistence(statePath)
+    restartedRouter := router.NewSMSRouter()
+    restartedTracker := health.NewTracker(health.DefaultBounceThreshold)
+    restartedAudit := audit.NewStore(100)
+    loadState(restartedPersistence, restartedRouter, restartedTracker, restartedAudit)
+
+    srv2 := httptest.NewServer(buildMux(restartedPersistence, restartedRouter, restartedTracker, restartedAudit))
+    defer srv2.Close()
+
+    // 4. Verify /api/sms/send still blocks the suppressed recipient after restart
+    resp = postJSON(srv2.URL, "/api/sms/send", `{"to":"+254700111222","message":"Test SMS after restart"}`)
+    var smsBody map[string]any
+    _ = json.NewDecoder(resp.Body).Decode(&smsBody)
+    resp.Body.Close()
+    if smsBody["status"] != "blocked" {
+        t.Fatalf("expected /api/sms/send status=blocked after restart, got %#v", smsBody)
+    }
+
+    // 5. Verify /api/outbound/send still returns 403 for the quarantined domain after restart
+    resp = postJSON(srv2.URL, "/api/outbound/send", `{"domain":"bounced.example.co.ke","recipient":"user@bounced.example.co.ke","subject":"Test after restart"}`)
+    var outBody map[string]any
+    _ = json.NewDecoder(resp.Body).Decode(&outBody)
+    resp.Body.Close()
+    if resp.StatusCode != http.StatusForbidden || outBody["reason"] != "domain_quarantined" {
+        t.Fatalf("expected 403 domain_quarantined after restart, got status=%d body=%#v", resp.StatusCode, outBody)
     }
 }
