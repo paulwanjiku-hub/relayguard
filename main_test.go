@@ -124,3 +124,46 @@ func TestEndToEndHTTPHandlers(t *testing.T) {
         t.Fatalf("expected 403 domain_quarantined after restart, got status=%d body=%#v", resp.StatusCode, outBody)
     }
 }
+
+func TestHTTPMethodAndPayloadValidation(t *testing.T) {
+    statePath := filepath.Join(t.TempDir(), "relayguard_state.json")
+    persistence := store.NewFilePersistence(statePath)
+
+    smsRouter := router.NewSMSRouter()
+    tracker := health.NewTracker(health.DefaultBounceThreshold)
+    auditStore := audit.NewStore(100)
+
+    srv := httptest.NewServer(buildMux(persistence, smsRouter, tracker, auditStore))
+    defer srv.Close()
+
+    endpoints := []string{
+        "/webhooks/sms",
+        "/webhooks/delivery",
+        "/api/sms/send",
+        "/api/outbound/send",
+    }
+
+    for _, path := range endpoints {
+        t.Run("GET_"+path, func(t *testing.T) {
+            resp, err := http.Get(srv.URL + path)
+            if err != nil {
+                t.Fatalf("GET %s failed: %v", path, err)
+            }
+            resp.Body.Close()
+            if resp.StatusCode != http.StatusMethodNotAllowed {
+                t.Fatalf("expected 405 Method Not Allowed for GET %s, got %d", path, resp.StatusCode)
+            }
+        })
+
+        t.Run("InvalidJSON_"+path, func(t *testing.T) {
+            resp, err := http.Post(srv.URL+path, "application/json", strings.NewReader(`{"invalid": json`))
+            if err != nil {
+                t.Fatalf("POST invalid JSON %s failed: %v", path, err)
+            }
+            resp.Body.Close()
+            if resp.StatusCode != http.StatusBadRequest {
+                t.Fatalf("expected 400 Bad Request for invalid JSON on %s, got %d", path, resp.StatusCode)
+            }
+        })
+    }
+}
