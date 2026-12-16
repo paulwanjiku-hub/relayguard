@@ -86,6 +86,16 @@ func (r *SMSRouter) OptOut(number string) {
     r.suppressed[clean] = true
 }
 
+func (r *SMSRouter) OptIn(number string) {
+    clean := strings.TrimSpace(number)
+    if clean == "" {
+        return
+    }
+    r.mu.Lock()
+    defer r.mu.Unlock()
+    delete(r.suppressed, clean)
+}
+
 func (r *SMSRouter) IsSuppressed(number string) bool {
     clean := strings.TrimSpace(number)
     r.mu.RLock()

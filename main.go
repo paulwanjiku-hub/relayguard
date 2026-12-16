@@ -1,4 +1,4 @@
-package main
+﻿package main
 
 import (
 	"encoding/json"
@@ -366,12 +366,18 @@ func buildMux(
 			http.Error(w, "invalid json", http.StatusBadRequest)
 			return
 		}
-		if strings.EqualFold(strings.TrimSpace(payload.Body), "STOP") {
-			smsRouter.OptOut(payload.From)
-			auditStore.RecordEvent("opt_out", payload.From, "suppressed", "Received STOP webhook")
-			auditStore.RecordCRMSync(payload.From, "opted_out", "hubspot_contacts_mock")
-			saveState(persistence, smsRouter, tracker, auditStore)
-		}
+		bodyClean := strings.ToUpper(strings.TrimSpace(payload.Body))
+                if bodyClean == "STOP" {
+                        smsRouter.OptOut(payload.From)
+                        auditStore.RecordEvent("opt_out", payload.From, "suppressed", "Received STOP webhook")
+                        auditStore.RecordCRMSync(payload.From, "opted_out", "hubspot_contacts_mock")
+                        saveState(persistence, smsRouter, tracker, auditStore)
+                } else if bodyClean == "START" || bodyClean == "UNSTOP" {
+                        smsRouter.OptIn(payload.From)
+                        auditStore.RecordEvent("opt_in", payload.From, "active", "Received "+bodyClean+" webhook")
+                        auditStore.RecordCRMSync(payload.From, "opted_in", "hubspot_contacts_mock")
+                        saveState(persistence, smsRouter, tracker, auditStore)
+                }
 		w.Header().Set("Content-Type", "application/json")
 		_ = json.NewEncoder(w).Encode(map[string]any{"status": "ok"})
 	})

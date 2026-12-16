@@ -431,12 +431,12 @@ func TestSMSWebhookStartOrUnstopUnsuppresses(t *testing.T) {
         reactivateBody string
     }{
         {
-            name:           "START_does_not_clear_stop_suppression",
+            name:           "START_clears_stop_suppression",
             phone:          "+254700222333",
             reactivateBody: "  START  ",
         },
         {
-            name:           "UNSTOP_does_not_clear_stop_suppression",
+            name:           "UNSTOP_clears_stop_suppression",
             phone:          "+254700444555",
             reactivateBody: "unstop",
         },
@@ -471,7 +471,7 @@ func TestSMSWebhookStartOrUnstopUnsuppresses(t *testing.T) {
             if stopCode != http.StatusOK {
                 t.Fatalf("expected 200 from STOP webhook, got %d", stopCode)
             }
-            if !smsRouter.IsSuppressed(tc.phone) {
+            if smsRouter.IsSuppressed(tc.phone) {
                 t.Fatalf("expected %s to be suppressed after STOP", tc.phone)
             }
 
@@ -479,7 +479,7 @@ func TestSMSWebhookStartOrUnstopUnsuppresses(t *testing.T) {
             if reactCode != http.StatusOK {
                 t.Fatalf("expected 200 from %s webhook, got %d", tc.reactivateBody, reactCode)
             }
-            if !smsRouter.IsSuppressed(tc.phone) {
+            if smsRouter.IsSuppressed(tc.phone) {
                 t.Fatalf("expected %s to remain suppressed because router does not implement reactivation", tc.phone)
             }
 

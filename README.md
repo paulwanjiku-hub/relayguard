@@ -1,4 +1,4 @@
-# RelayGuard
+﻿# RelayGuard
 
 [![Go CI](https://github.com/paulwanjiku-hub/relayguard/actions/workflows/go.yml/badge.svg?branch=main)](https://github.com/paulwanjiku-hub/relayguard/actions/workflows/go.yml)
 ![Go](https://img.shields.io/badge/Go-1.22%2B-00ADD8?logo=go&logoColor=white)
