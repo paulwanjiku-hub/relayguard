@@ -1,0 +1,23 @@
+﻿# Auto-detect text files and normalize line endings to LF in the repository.
+* text=auto eol=lf
+
+# Explicitly enforce LF for source, config, and workflow files.
+*.go text eol=lf
+*.mod text eol=lf
+*.sum text eol=lf
+*.yml text eol=lf
+*.yaml text eol=lf
+*.json text eol=lf
+*.md text eol=lf
+*.sh text eol=lf
+
+# Keep PowerShell scripts and batch files on CRLF if needed by Windows shells.
+*.ps1 text eol=crlf
+*.bat text eol=crlf
+
+# Binary artifacts should never undergo line-ending conversion.
+*.exe binary
+*.png binary
+*.jpg binary
+*.jpeg binary
+*.webp binary
