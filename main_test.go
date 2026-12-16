@@ -167,3 +167,79 @@ func TestHTTPMethodAndPayloadValidation(t *testing.T) {
         })
     }
 }
+
+func TestStatusAndDNSCheckEndpoints(t *testing.T) {
+    statePath := filepath.Join(t.TempDir(), "relayguard_state.json")
+    persistence := store.NewFilePersistence(statePath)
+
+    smsRouter := router.NewSMSRouter()
+    tracker := health.NewTracker(health.DefaultBounceThreshold)
+    auditStore := audit.NewStore(100)
+
+    smsRouter.OptOut("+254700111222")
+    if _, err := tracker.Record(health.DeliveryEvent{
+        Domain:    "bounced.example.co.ke",
+        Recipient: "user@bounced.example.co.ke",
+        EventType: "bounced",
+        Reason:    "550 mailbox unavailable",
+    }); err != nil {
+        t.Fatalf("failed to record bounce event: %v", err)
+    }
+    auditStore.RecordEvent("opt_out", "+254700111222", "suppressed", "Received STOP")
+    auditStore.RecordCRMSync("+254700111222", "opted_out", "hubspot_contacts_mock")
+
+    srv := httptest.NewServer(buildMux(persistence, smsRouter, tracker, auditStore))
+    defer srv.Close()
+
+    t.Run("GET_api_status", func(t *testing.T) {
+        resp, err := http.Get(srv.URL + "/api/status")
+        if err != nil {
+            t.Fatalf("GET /api/status failed: %v", err)
+        }
+        defer resp.Body.Close()
+
+        if resp.StatusCode != http.StatusOK {
+            t.Fatalf("expected 200 from /api/status, got %d", resp.StatusCode)
+        }
+
+        var body map[string]any
+        if err := json.NewDecoder(resp.Body).Decode(&body); err != nil {
+            t.Fatalf("failed to decode /api/status JSON: %v", err)
+        }
+        if len(body) == 0 {
+            t.Fatalf("expected non-empty status payload from /api/status")
+        }
+    })
+
+    t.Run("POST_api_dns_check_missing_domain", func(t *testing.T) {
+        resp, err := http.Post(srv.URL+"/api/dns/check", "application/json", strings.NewReader(`{}`))
+        if err != nil {
+            t.Fatalf("POST /api/dns/check failed: %v", err)
+        }
+        defer resp.Body.Close()
+
+        if resp.StatusCode != http.StatusBadRequest {
+            t.Fatalf("expected 400 for missing domain on /api/dns/check, got %d", resp.StatusCode)
+        }
+    })
+
+    t.Run("POST_api_dns_check_valid_domain", func(t *testing.T) {
+        resp, err := http.Post(srv.URL+"/api/dns/check", "application/json", strings.NewReader(`{"domain":"example.com"}`))
+        if err != nil {
+            t.Fatalf("POST /api/dns/check failed: %v", err)
+        }
+        defer resp.Body.Close()
+
+        if resp.StatusCode != http.StatusOK {
+            t.Fatalf("expected 200 for valid domain on /api/dns/check, got %d", resp.StatusCode)
+        }
+
+        var body map[string]any
+        if err := json.NewDecoder(resp.Body).Decode(&body); err != nil {
+            t.Fatalf("failed to decode /api/dns/check JSON: %v", err)
+        }
+        if body["domain"] != "example.com" && body["Domain"] != "example.com" {
+            t.Fatalf("expected domain example.com in /api/dns/check response, got %#v", body)
+        }
+    })
+}
