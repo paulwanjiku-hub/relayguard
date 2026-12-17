@@ -20,6 +20,5 @@ ENV PORT=8080
 ENV RELAYGUARD_STATE_FILE=/data/relayguard_state.json
 
 EXPOSE 8080
-VOLUME ["/data"]
 
 CMD ["/app/relayguard"]
