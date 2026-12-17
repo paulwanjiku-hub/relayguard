@@ -541,3 +541,60 @@ func TestOutboundBlockedAfterBounceThreshold(t *testing.T) {
 		t.Fatalf("expected quarantined domain %s not to queue message, got code=%d body=%#v", domain, sendCode, sendBody)
 	}
 }
+
+func TestRequireAPIKeyMiddleware(t *testing.T) {
+	handler := requireAPIKey(func(w http.ResponseWriter, r *http.Request) {
+		writeJSON(w, http.StatusOK, map[string]string{"status": "ok"})
+	})
+
+	t.Run("allows request when RELAYGUARD_API_KEY is unset", func(t *testing.T) {
+		t.Setenv("RELAYGUARD_API_KEY", "")
+
+		req := httptest.NewRequest(http.MethodGet, "/api/status", nil)
+		rec := httptest.NewRecorder()
+		handler(rec, req)
+
+		if rec.Code != http.StatusOK {
+			t.Fatalf("expected status 200, got %d", rec.Code)
+		}
+	})
+
+	t.Run("blocks missing or invalid key with 401 when RELAYGUARD_API_KEY is set", func(t *testing.T) {
+		t.Setenv("RELAYGUARD_API_KEY", "test-secret-key")
+
+		reqNoKey := httptest.NewRequest(http.MethodGet, "/api/status", nil)
+		recNoKey := httptest.NewRecorder()
+		handler(recNoKey, reqNoKey)
+		if recNoKey.Code != http.StatusUnauthorized {
+			t.Fatalf("expected status 401 without key, got %d", recNoKey.Code)
+		}
+
+		reqBadKey := httptest.NewRequest(http.MethodGet, "/api/status", nil)
+		reqBadKey.Header.Set("X-API-Key", "wrong-key")
+		recBadKey := httptest.NewRecorder()
+		handler(recBadKey, reqBadKey)
+		if recBadKey.Code != http.StatusUnauthorized {
+			t.Fatalf("expected status 401 with invalid key, got %d", recBadKey.Code)
+		}
+	})
+
+	t.Run("allows valid X-API-Key and X-RapidAPI-Proxy-Secret headers", func(t *testing.T) {
+		t.Setenv("RELAYGUARD_API_KEY", "test-secret-key")
+
+		reqAPIKey := httptest.NewRequest(http.MethodGet, "/api/status", nil)
+		reqAPIKey.Header.Set("X-API-Key", "test-secret-key")
+		recAPIKey := httptest.NewRecorder()
+		handler(recAPIKey, reqAPIKey)
+		if recAPIKey.Code != http.StatusOK {
+			t.Fatalf("expected status 200 with valid X-API-Key, got %d", recAPIKey.Code)
+		}
+
+		reqRapid := httptest.NewRequest(http.MethodGet, "/api/status", nil)
+		reqRapid.Header.Set("X-RapidAPI-Proxy-Secret", "test-secret-key")
+		recRapid := httptest.NewRecorder()
+		handler(recRapid, reqRapid)
+		if recRapid.Code != http.StatusOK {
+			t.Fatalf("expected status 200 with valid X-RapidAPI-Proxy-Secret, got %d", recRapid.Code)
+		}
+	})
+}

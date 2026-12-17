@@ -46,7 +46,7 @@ func main() {
 	persistence := store.NewFilePersistence(statePath)
 	loadState(persistence, smsRouter, healthTracker, auditStore)
 
-	http.HandleFunc("/api/dns", func(w http.ResponseWriter, r *http.Request) {
+	http.HandleFunc("/api/dns", requireAPIKey(func(w http.ResponseWriter, r *http.Request) {
 		domain := strings.TrimSpace(r.URL.Query().Get("domain"))
 		if domain == "" {
 			writeJSON(w, http.StatusBadRequest, map[string]string{"error": "domain query parameter is required"})
@@ -67,9 +67,9 @@ func main() {
 			"quarantined":     quarantined,
 			"bounce_rate_pct": bounceRate,
 		})
-	})
+	}))
 
-	http.HandleFunc("/api/dns/check", func(w http.ResponseWriter, r *http.Request) {
+	http.HandleFunc("/api/dns/check", requireAPIKey(func(w http.ResponseWriter, r *http.Request) {
 		domain := strings.TrimSpace(r.URL.Query().Get("domain"))
 		if r.Method == http.MethodPost {
 			var body struct {
@@ -105,9 +105,9 @@ func main() {
 			"quarantined":     quarantined,
 			"bounce_rate_pct": bounceRate,
 		})
-	})
+	}))
 
-	http.HandleFunc("/api/sms/send", func(w http.ResponseWriter, r *http.Request) {
+	http.HandleFunc("/api/sms/send", requireAPIKey(func(w http.ResponseWriter, r *http.Request) {
 		if r.Method != http.MethodPost {
 			writeJSON(w, http.StatusMethodNotAllowed, map[string]string{"error": "method not allowed"})
 			return
@@ -152,9 +152,9 @@ func main() {
 		auditStore.RecordEvent("sms_send", resp.To, resp.Status, resp.Provider+" ("+resp.Details+")")
 		saveState(persistence, smsRouter, healthTracker, auditStore)
 		writeJSON(w, http.StatusOK, resp)
-	})
+	}))
 
-	http.HandleFunc("/api/sms/toggle-outage", func(w http.ResponseWriter, r *http.Request) {
+	http.HandleFunc("/api/sms/toggle-outage", requireAPIKey(func(w http.ResponseWriter, r *http.Request) {
 		if r.Method != http.MethodPost {
 			writeJSON(w, http.StatusMethodNotAllowed, map[string]string{"error": "method not allowed"})
 			return
@@ -168,7 +168,7 @@ func main() {
 		auditStore.RecordEvent("outage_toggle", "primary_sms_route", stateStr, "Toggled primary outage flag")
 		saveState(persistence, smsRouter, healthTracker, auditStore)
 		writeJSON(w, http.StatusOK, map[string]bool{"primary_down": isDown})
-	})
+	}))
 
 	http.HandleFunc("/webhooks/sms", func(w http.ResponseWriter, r *http.Request) {
 		if r.Method != http.MethodPost {
@@ -215,7 +215,7 @@ func main() {
 		})
 	})
 
-	http.HandleFunc("/api/outbound/send", func(w http.ResponseWriter, r *http.Request) {
+	http.HandleFunc("/api/outbound/send", requireAPIKey(func(w http.ResponseWriter, r *http.Request) {
 		if r.Method != http.MethodPost {
 			writeJSON(w, http.StatusMethodNotAllowed, map[string]string{"error": "method not allowed"})
 			return
@@ -257,7 +257,7 @@ func main() {
 			"recipient":       recipient,
 			"bounce_rate_pct": bounceRate,
 		})
-	})
+	}))
 
 	http.HandleFunc("/webhooks/delivery", func(w http.ResponseWriter, r *http.Request) {
 		if r.Method != http.MethodPost {
@@ -290,7 +290,7 @@ func main() {
 		writeJSON(w, http.StatusOK, state)
 	})
 
-	http.HandleFunc("/api/status", func(w http.ResponseWriter, r *http.Request) {
+	http.HandleFunc("/api/status", requireAPIKey(func(w http.ResponseWriter, r *http.Request) {
 		if r.Method != http.MethodGet {
 			writeJSON(w, http.StatusMethodNotAllowed, map[string]string{"error": "method not allowed"})
 			return
@@ -307,7 +307,7 @@ func main() {
 			"crm_syncs":     crmSyncs,
 			"audit_log":     entries,
 		})
-	})
+	}))
 
 	port := strings.TrimSpace(os.Getenv("PORT"))
 	if port == "" {
@@ -390,6 +390,26 @@ func saveState(persistence *store.FilePersistence, smsRouter *router.SMSRouter, 
 	}
 	if err := persistence.Save(snap); err != nil {
 		log.Printf("warning: failed to persist state: %v", err)
+	}
+}
+
+func requireAPIKey(next http.HandlerFunc) http.HandlerFunc {
+	return func(w http.ResponseWriter, r *http.Request) {
+		expected := strings.TrimSpace(os.Getenv("RELAYGUARD_API_KEY"))
+		if expected == "" {
+			next(w, r)
+			return
+		}
+
+		provided := strings.TrimSpace(r.Header.Get("X-API-Key"))
+		if provided == "" {
+			provided = strings.TrimSpace(r.Header.Get("X-RapidAPI-Proxy-Secret"))
+		}
+		if provided != expected {
+			writeJSON(w, http.StatusUnauthorized, map[string]string{"error": "unauthorized"})
+			return
+		}
+		next(w, r)
 	}
 }
 

@@ -1,0 +1,7 @@
+.git
+.github
+*.exe
+*.test
+relayguard_state.json
+relayguard_state.json.bak
+smoke_test.ps1

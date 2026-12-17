@@ -1,0 +1,290 @@
+openapi: 3.0.3
+info:
+  title: RelayGuard Deliverability & DNS Health API
+  version: 1.0.0
+  description: >-
+    Check domain MX, SPF, and DMARC records alongside live quarantine and
+    bounce-rate status, or inspect RelayGuard SMS suppression, domain health,
+    CRM syncs, and audit logs.
+servers:
+  - url: https://your-relayguard-host.example.com
+    description: Production RelayGuard deployment (replace with your hosted URL)
+
+security:
+  - ApiKeyAuth: []
+  - RapidApiProxySecret: []
+
+paths:
+  /api/dns/check:
+    get:
+      summary: Check domain DNS & deliverability health (GET)
+      description: >-
+        Inspects MX, SPF, and DMARC records for a target domain and combines
+        DNS health with RelayGuard's bounce-rate quarantine status.
+      operationId: checkDomainDnsGet
+      parameters:
+        - name: domain
+          in: query
+          required: true
+          description: Target domain name to inspect (e.g., example.com).
+          schema:
+            type: string
+            example: example.com
+      responses:
+        "200":
+          description: DNS and quarantine evaluation for the requested domain
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/DnsCheckResponse"
+              example:
+                domain: example.com
+                has_mx: true
+                has_spf: true
+                spf_record: "v=spf1 include:_spf.google.com ~all"
+                has_dmarc: true
+                dmarc_record: "v=DMARC1; p=quarantine; rua=mailto:dmarc@example.com"
+                healthy: true
+                quarantined: false
+                bounce_rate_pct: 0
+        "400":
+          description: Missing or invalid domain parameter
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+              example:
+                error: domain is required
+        "401":
+          description: Missing or invalid API key
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+              example:
+                error: unauthorized
+        "405":
+          description: Method not allowed
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+              example:
+                error: method not allowed
+
+    post:
+      summary: Check domain DNS & deliverability health (POST)
+      description: >-
+        Accepts a JSON payload with `domain` (or a `domain` query parameter)
+        and returns MX, SPF, DMARC, and quarantine health data.
+      operationId: checkDomainDnsPost
+      parameters:
+        - name: domain
+          in: query
+          required: false
+          description: Optional fallback domain query parameter if omitted in JSON body.
+          schema:
+            type: string
+            example: example.com
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required:
+                - domain
+              properties:
+                domain:
+                  type: string
+                  example: example.com
+      responses:
+        "200":
+          description: DNS and quarantine evaluation for the requested domain
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/DnsCheckResponse"
+              example:
+                domain: example.com
+                has_mx: true
+                has_spf: true
+                spf_record: "v=spf1 include:_spf.google.com ~all"
+                has_dmarc: true
+                dmarc_record: "v=DMARC1; p=quarantine; rua=mailto:dmarc@example.com"
+                healthy: true
+                quarantined: false
+                bounce_rate_pct: 0
+        "400":
+          description: Invalid JSON payload or missing domain
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+              example:
+                error: invalid JSON payload
+        "401":
+          description: Missing or invalid API key
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+              example:
+                error: unauthorized
+        "405":
+          description: Method not allowed
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+              example:
+                error: method not allowed
+
+  /api/status:
+    get:
+      summary: Get RelayGuard engine status
+      description: >-
+        Returns SMS router outage/suppression state, domain health records,
+        CRM sync events, and recent audit log entries.
+      operationId: getRelayGuardStatus
+      responses:
+        "200":
+          description: Current RelayGuard state snapshot
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/StatusResponse"
+              example:
+                router:
+                  primary_down: false
+                  sandbox_credentials: false
+                  suppressed_numbers:
+                    - "+254700000000"
+                domain_health: {}
+                crm_syncs: []
+                audit_log: []
+        "401":
+          description: Missing or invalid API key
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+              example:
+                error: unauthorized
+        "405":
+          description: Method not allowed
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+              example:
+                error: method not allowed
+
+components:
+  securitySchemes:
+    ApiKeyAuth:
+      type: apiKey
+      in: header
+      name: X-API-Key
+      description: Direct API key matching RELAYGUARD_API_KEY.
+    RapidApiProxySecret:
+      type: apiKey
+      in: header
+      name: X-RapidAPI-Proxy-Secret
+      description: Proxy secret header sent by RapidAPI matching RELAYGUARD_API_KEY.
+
+  schemas:
+    DnsCheckResponse:
+      type: object
+      required:
+        - domain
+        - has_mx
+        - has_spf
+        - spf_record
+        - has_dmarc
+        - dmarc_record
+        - healthy
+        - quarantined
+        - bounce_rate_pct
+      properties:
+        domain:
+          type: string
+          example: example.com
+        has_mx:
+          type: boolean
+          example: true
+        has_spf:
+          type: boolean
+          example: true
+        spf_record:
+          type: string
+          example: "v=spf1 include:_spf.google.com ~all"
+        has_dmarc:
+          type: boolean
+          example: true
+        dmarc_record:
+          type: string
+          example: "v=DMARC1; p=quarantine; rua=mailto:dmarc@example.com"
+        healthy:
+          type: boolean
+          example: true
+        quarantined:
+          type: boolean
+          example: false
+        bounce_rate_pct:
+          type: number
+          format: double
+          example: 0
+
+    StatusResponse:
+      type: object
+      required:
+        - router
+        - domain_health
+        - crm_syncs
+        - audit_log
+      properties:
+        router:
+          type: object
+          required:
+            - primary_down
+            - sandbox_credentials
+            - suppressed_numbers
+          properties:
+            primary_down:
+              type: boolean
+              example: false
+            sandbox_credentials:
+              type: boolean
+              example: false
+            suppressed_numbers:
+              type: array
+              items:
+                type: string
+              example:
+                - "+254700000000"
+        domain_health:
+          type: object
+          additionalProperties: true
+          example: {}
+        crm_syncs:
+          type: array
+          items:
+            type: object
+            additionalProperties: true
+          example: []
+        audit_log:
+          type: array
+          items:
+            type: object
+            additionalProperties: true
+          example: []
+
+    ErrorResponse:
+      type: object
+      required:
+        - error
+      properties:
+        error:
+          type: string
+          example: unauthorized
